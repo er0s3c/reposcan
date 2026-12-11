@@ -490,11 +490,19 @@ def add_primarylocationlinehash(
     """
     # Counted per file, so a line repeated in two files still hashes to ":1" in each.
     occurrences: dict[tuple[str, str], int] = {}
+    # Each file is read and split once, however many findings point into it: a repo
+    # can report tens of thousands of findings in one file.
+    sources: dict[tuple[str, str], list[str]] = {}
     for finding in run.results:
         if "primaryLocationLineHash" in finding.result.get("partialFingerprints", {}):
             continue
-        content = read_source(ctx, target, finding) if finding.line > 0 else None
-        lines = content.splitlines() if content is not None else []
+        lines: list[str] = []
+        if finding.line > 0:
+            key = (finding.commit, finding.uri)
+            if key not in sources:
+                content = read_source(ctx, target, finding)
+                sources[key] = content.splitlines() if content is not None else []
+            lines = sources[key]
         line = lines[finding.line - 1].strip() if 0 < finding.line <= len(lines) else ""
         if not line:
             logger.warning(

@@ -162,6 +162,43 @@ def test_identical_lines_in_one_file_get_distinct_fingerprints() -> None:
     assert hashes == [f"{digest}:1", f"{digest}:2"]
 
 
+def test_add_primarylocationlinehash_reads_each_file_once_per_commit() -> None:
+    files = {
+        "a.py": "x = 1\ny = 2\nz = 3\n",
+        "b.py": "x = 1\n",
+        "c.py": "w = 0\n",
+    }
+    commands: list[list[str]] = []
+
+    class _Ctx:
+        def run(self, command: list[str], **kwargs: object) -> Result[ExecResult]:
+            commands.append(command)
+            # `git show <commit>:<uri>` for a commit, `cat <uri>` for the work tree
+            uri = command[-1].split(":", 1)[-1]
+            return ExecResult(0, files[uri], "")
+
+    findings = [
+        sarif.SarifResult.build("R", "m", uri, line, "trufflehog", "/r")
+        for uri, line in (("a.py", 1), ("a.py", 2), ("a.py", 3), ("b.py", 1))
+    ]
+    findings.append(sarif.SarifResult.build("R", "m", "c.py", 1, "trufflehog", "/r"))
+    findings[-1].set_commit("abc123")
+    run = sarif.SarifRun.from_results("trufflehog", "1.0", findings)
+    sarif.add_primarylocationlinehash(run, cast(ExecutionContext, _Ctx()), "/r")
+
+    # a.py and b.py from the work tree, c.py from abc123: three reads, not five.
+    assert len(commands) == 3
+    assert commands[-1] == ["git", "show", "abc123:c.py"]
+    expected_lines = ["x = 1", "y = 2", "z = 3", "x = 1", "w = 0"]
+    hashes = [
+        stored.result["partialFingerprints"]["primaryLocationLineHash"]
+        for stored in run.results
+    ]
+    assert hashes == [
+        hashlib.sha256(line.encode()).hexdigest()[:16] + ":1" for line in expected_lines
+    ]
+
+
 def test_add_primarylocationlinehash_skips_when_the_source_is_unreadable() -> None:
     class _Ctx:
         def run(self, command: list[str], **kwargs: object) -> Result[ExecResult]:
