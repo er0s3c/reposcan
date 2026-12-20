@@ -40,9 +40,8 @@
 - Suppressed findings (e.g., semgrep findings ignored with `# nosemgrep`) no
   longer trigger `--fail-on`, appear in tables, count toward the GitHub Action's
   summary, or get uploaded to code scanning.
-- cdxgen no longer discards its whole SBOM when one dependency extractor fails.
-  Its secure mode turned on `--fail-on-error`; the SBOM scan now passes
-  `--no-fail-on-error`.
+- After a strict cdxgen failure, reposcan retries to recover a usable SBOM.
+  It reports the resulting inventory as partial because coverage is unverified.
 
 ## 0.2.0 - 2026-08-28
 

@@ -179,6 +179,11 @@ def parse(text: str, scanner: str | None = None) -> CycloneDxDocument | None:
     # syft always lists a component named "." (or "./") for the scanned
     # directory, which is the source, not a dependency.
     components = document.get("components")
+    if "components" in document and (
+        not isinstance(components, list)
+        or any(not isinstance(component, dict) for component in components)
+    ):
+        return None
     if isinstance(components, list):
         document["components"] = [
             component

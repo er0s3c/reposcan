@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict
+from collections import deque
+from dataclasses import asdict, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ from reposcan.scans import cyclonedx, sarif
 from reposcan.scans.gitignore import GitIgnore
 from reposcan.scans.model import ToolInvocation, ToolInvocationRecord
 from reposcan.scans.resolve import resolve_dependencies
+from reposcan.scans.sbom import cdxgen_recovery
 from reposcan.tools.registry import TOOLS
 
 if TYPE_CHECKING:
@@ -24,7 +26,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_ToolOutputs = list[tuple[ToolInvocation, ExecResult]]
+_ToolOutputs = list[tuple[ToolInvocation, ExecResult, int]]
 
 
 def _run_tools(
@@ -35,6 +37,7 @@ def _run_tools(
     ignored: GitIgnore,
     *,
     stream: bool,
+    recover_sbom: bool = False,
 ) -> tuple[_ToolOutputs, list[ToolInvocationRecord]] | Failure:
     """Run each of `scan`'s tools against `target`, collecting their outputs.
 
@@ -50,14 +53,18 @@ def _run_tools(
         tool_root: Where the tools are installed in the context.
         ignored: The git-ignored paths, whose tool flags are added to each command.
         stream: When True, echo each tool's live progress (its stderr) to the console.
+        recover_sbom: Retry a failed strict cdxgen SBOM attempt permissively.
 
     Returns:
-        The (invocation, output) of each tool that ran, plus provenance records, or the
+        The (invocation, output, provenance index) of each tool that ran,
+        plus provenance records, or the
         first Failure encountered.
     """
     outputs: _ToolOutputs = []
     provenance: list[ToolInvocationRecord] = []
-    for invocation in scan.invocations(ctx, target):
+    invocations = deque(scan.invocations(ctx, target))
+    while invocations:
+        invocation = invocations.popleft()
         tool = TOOLS.get(invocation.tool)
         if tool is None:
             return Failure(reason=f"unknown tool: {invocation.tool}")
@@ -95,6 +102,14 @@ def _run_tools(
             )
         )
         if result.exit_code not in invocation.ok_codes:
+            if recover_sbom and result.exit_code == 1:
+                retry = cdxgen_recovery(invocation)
+                if retry is not None:
+                    logger.warning(
+                        "cdxgen strict scan failed; retrying to recover a partial SBOM"
+                    )
+                    invocations.appendleft(retry)
+                    continue
             reason = result.stderr.strip() or f"exit code {result.exit_code}"
             if invocation.optional:
                 logger.warning("skipping %s: %s", invocation.tool, reason)
@@ -104,14 +119,19 @@ def _run_tools(
             content = read_file(
                 ctx, invocation.output_file, cwd=invocation.cwd or target
             )
+            if recover_sbom and invocation.tool == "cdxgen":
+                ctx.run(
+                    ["rm", "-f", invocation.output_file], cwd=invocation.cwd or target
+                )
             if content is None:
                 note = f"{invocation.tool} wrote no output to {invocation.output_file}"
                 if invocation.optional:
                     logger.warning("%s", note)
+                    provenance[-1] = replace(provenance[-1], successful=False)
                     continue
                 return Failure(reason=note)
             result = ExecResult(result.exit_code, content, result.stderr)
-        outputs.append((invocation, result))
+        outputs.append((invocation, result, len(provenance) - 1))
     return outputs, provenance
 
 
@@ -143,7 +163,7 @@ def run_scan(
         return outcome
     outputs, provenance = outcome
     runs: list[sarif.SarifRun] = []
-    for invocation, output in outputs:
+    for invocation, output, _ in outputs:
         created = scan.create_run(invocation.tool, output, target)
         if isinstance(created, Failure):
             if invocation.optional:
@@ -184,16 +204,19 @@ def run_sbom_scan(
         allow_code_execution=sbom.allow_code_execution,
     )
     ignored = GitIgnore.from_context(ctx, target)
-    outcome = _run_tools(sbom, ctx, target, tool_root, ignored, stream=stream)
+    outcome = _run_tools(
+        sbom, ctx, target, tool_root, ignored, stream=stream, recover_sbom=True
+    )
     if isinstance(outcome, Failure):
         return outcome
     outputs, provenance = outcome
     documents: list[cyclonedx.CycloneDxDocument] = []
-    for invocation, output in outputs:
+    for invocation, output, index in outputs:
         document = cyclonedx.parse(output.stdout, invocation.tool)
         if document is None:
             if invocation.optional:
                 logger.warning("skipping %s: not CycloneDX", invocation.tool)
+                provenance[index] = replace(provenance[index], successful=False)
                 continue
             return Failure(reason=f"{invocation.tool} did not produce CycloneDX output")
         documents.append(document)

@@ -15,7 +15,7 @@ from reposcan.db import write as db_write
 from reposcan.execution.context import RunUser, host_user
 from reposcan.execution.process import Failure
 from reposcan.output import DEFAULT_ROW_LIMIT, Format
-from reposcan.scans.analysis import Analysis, utc_now
+from reposcan.scans.analysis import Analysis, ScanStatus, scan_status, utc_now
 from reposcan.scans.repo import read_repository_state
 from reposcan.scans.run import run_sbom_scan
 from reposcan.scans.sbom import SbomScan
@@ -129,5 +129,8 @@ class SbomCommand(Action):
             if isinstance(failure, Failure):
                 logger.error(failure.reason)
                 return 1
-            logger.info("sbom complete: %d component(s)", artifact.count())
+            if scan_status(artifact) is ScanStatus.PARTIAL:
+                logger.warning("sbom partial: %d component(s)", artifact.count())
+            else:
+                logger.info("sbom complete: %d component(s)", artifact.count())
             return 0

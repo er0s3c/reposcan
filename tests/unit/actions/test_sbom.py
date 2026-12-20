@@ -8,9 +8,12 @@ import json
 import tempfile
 from contextlib import redirect_stdout
 
+import pytest
+
 import reposcan.actions.sbom as sbom_cmd
 from reposcan import reposcan_version
 from reposcan.execution.process import Failure
+from reposcan.scans.model import ToolInvocationRecord
 from reposcan.scans.sbom import SbomScan
 from tests.unit.actions.helpers import (
     FAKE_REPOSITORY,
@@ -67,3 +70,22 @@ def test_the_sbom_carries_analysis_metadata() -> None:
     repository = properties["reposcan:repository"]
     assert repository["origin"] == FAKE_REPOSITORY.identity.origin
     assert repository["commitSha"] == FAKE_REPOSITORY.commit_sha
+
+
+def test_sbom_warns_that_recovered_inventory_is_partial(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    artifact = sbom_artifact(2)
+    artifact.record_invocations(
+        [
+            ToolInvocationRecord("cdxgen", [], exit_code=1),
+            ToolInvocationRecord("cdxgen", [], exit_code=0, successful=True),
+        ]
+    )
+    with tempfile.TemporaryDirectory() as repo:
+        action = sbom_cmd.SbomCommand(path=repo)
+        with patch_run_sbom_scan(sbom_cmd, artifact), redirect_stdout(io.StringIO()):
+            code = action.run()
+    assert code == 0
+    assert "sbom partial: 2 component(s)" in caplog.text
+    assert "sbom complete" not in caplog.text

@@ -12,12 +12,28 @@ cdxgen interleaves progress logs on stdout, so stdout is not a reliable channel.
 stays optional: if it fails, trivy + syft still produce the SBOM.
 """
 
+from dataclasses import replace
+from uuid import uuid4
+
 from reposcan.execution.context import ExecutionContext
 from reposcan.scans.base import DependencyResolvingScan
 from reposcan.scans.model import ToolInvocation
 
-# Where cdxgen writes its BOM inside the (ephemeral) scan container; run_scan reads it.
-_CDXGEN_OUTPUT = "/tmp/cdxgen-sbom.json"
+
+def _cdxgen_output() -> str:
+    # Each attempt writes a new file; never read a prior attempt's BOM.
+    return f"/tmp/reposcan-cdxgen-{uuid4().hex}.json"
+
+
+def cdxgen_recovery(invocation: ToolInvocation) -> ToolInvocation | None:
+    """Build one permissive retry of a failed strict cdxgen command."""
+    if invocation.tool != "cdxgen" or "--fail-on-error" not in invocation.args:
+        return None
+    output = _cdxgen_output()
+    args = invocation.args.copy()
+    args[args.index("--fail-on-error")] = "--no-fail-on-error"
+    args[args.index("-o") + 1] = output
+    return replace(invocation, args=args, output_file=output)
 
 
 class SbomScan(DependencyResolvingScan):
@@ -67,15 +83,13 @@ class SbomScan(DependencyResolvingScan):
         ]
         # --no-install-deps (and the pre-build lifecycle) keep cdxgen to static
         # manifest/lockfile parsing, so it never runs the repo's setup.py/build backend.
-        # CDXGEN_SECURE_MODE turns on --fail-on-error by default, which makes cdxgen
-        # exit 1 and write no BOM as soon as one extractor fails (e.g. a Go or Maven
-        # lookup). --no-fail-on-error keeps what the other extractors found.
+        # Use strict exit status to distinguish success before trying recovery.
         cdxgen_args = [
             "--no-install-deps",
             "--lifecycle",
             "pre-build",
             "--no-banner",
-            "--no-fail-on-error",
+            "--fail-on-error",
         ]
         if self.include_dev_dependencies:
             trivy_args.append("--include-dev-deps")
@@ -83,7 +97,8 @@ class SbomScan(DependencyResolvingScan):
         else:
             cdxgen_args.append("--required-only")
         trivy_args.append(target)
-        cdxgen_args += ["-o", _CDXGEN_OUTPUT, target]
+        cdxgen_output = _cdxgen_output()
+        cdxgen_args += ["-o", cdxgen_output, target]
 
         return [
             ToolInvocation("trivy", trivy_args),
@@ -98,7 +113,7 @@ class SbomScan(DependencyResolvingScan):
                 # CDXGEN_SECURE_MODE is defense-in-depth: if any code path still tried
                 # to install, cdxgen would inject python -S and pip --only-binary.
                 env={"CDXGEN_SECURE_MODE": "true"},
-                output_file=_CDXGEN_OUTPUT,
+                output_file=cdxgen_output,
                 optional=True,
             ),
         ]

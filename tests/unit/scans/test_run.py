@@ -4,7 +4,11 @@
 """Tests for the scan driver (reposcan.scans.run.run_scan)."""
 
 import hashlib
+import json
 from collections.abc import Mapping, Sequence
+from pathlib import PurePosixPath
+
+import pytest
 
 from reposcan.execution.context import ExecutionContext
 from reposcan.execution.process import ExecResult, Failure
@@ -12,7 +16,8 @@ from reposcan.scans import sarif
 from reposcan.scans.analysis import ScanStatus, scan_status
 from reposcan.scans.base import SecurityScan
 from reposcan.scans.model import ToolInvocation
-from reposcan.scans.run import run_scan
+from reposcan.scans.run import run_sbom_scan, run_scan
+from reposcan.scans.sbom import SbomScan
 
 
 class _FakeContext:
@@ -192,3 +197,81 @@ def test_a_scan_whose_tools_all_succeeded_is_complete() -> None:
     run = run_scan(scan, ctx, "/scan/acme", "/opt/reposcan")
     assert not isinstance(run, Failure)
     assert scan_status(run) is ScanStatus.COMPLETE
+
+
+def _bom(*names: str) -> str:
+    return json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"type": "library", "name": name} for name in names],
+        }
+    )
+
+
+class _SbomContext(_FakeContext):
+    def __init__(self, strict: int, recovery: str | None) -> None:
+        super().__init__(ExecResult(0, "", ""))
+        self.strict = strict
+        self.recovery = recovery
+        self.files: dict[str, str] = {}
+        self.attempts: list[list[str]] = []
+
+    def run(self, command: Sequence[str], **kwargs: object) -> ExecResult:
+        tool = PurePosixPath(command[0]).name
+        args = list(command)
+        if tool in ("trivy", "syft"):
+            return ExecResult(0, _bom(tool), "")
+        if tool == "cdxgen":
+            self.attempts.append(args)
+            output = args[args.index("-o") + 1]
+            if "--no-fail-on-error" not in args:
+                if self.strict == 0:
+                    self.files[output] = _bom("strict", ".")
+                return ExecResult(self.strict, "", "")
+            if self.recovery is not None:
+                self.files[output] = self.recovery
+            return ExecResult(0, "", "")
+        if tool == "cat" and args[-1] in self.files:
+            return ExecResult(0, self.files[args[-1]], "")
+        if tool == "rm":
+            self.files.pop(args[-1], None)
+            return ExecResult(0, "", "")
+        return ExecResult(1, "", "")
+
+
+def test_sbom_healthy_run_merges_and_filters_without_a_retry() -> None:
+    ctx = _SbomContext(0, None)
+    artifact = run_sbom_scan(SbomScan(), ctx, "/scan/acme", "/opt/reposcan")
+    assert not isinstance(artifact, Failure)
+    assert {c["name"] for c in artifact.components()} == {"trivy", "syft", "strict"}
+    assert scan_status(artifact) is ScanStatus.COMPLETE
+    assert len(ctx.attempts) == 1
+
+
+@pytest.mark.parametrize(
+    ("recovery", "recovered"),
+    [
+        (_bom("recovered", "./"), True),
+        (None, False),
+        ("not JSON", False),
+        ('{"bomFormat":"CycloneDX","components":[null]}', False),
+    ],
+)
+def test_sbom_failed_strict_attempt_never_looks_complete(
+    recovery: str | None, recovered: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    ctx = _SbomContext(1, recovery)
+    artifact = run_sbom_scan(SbomScan(), ctx, "/scan/acme", "/opt/reposcan")
+    assert not isinstance(artifact, Failure)
+    expected = {"trivy", "syft"}
+    if recovered:
+        expected.add("recovered")
+    assert {c["name"] for c in artifact.components()} == expected
+    assert scan_status(artifact) is ScanStatus.PARTIAL
+    attempts = [i for i in artifact.tool_invocations if i.tool == "cdxgen"]
+    assert [(i.exit_code, i.successful) for i in attempts] == [
+        (1, False),
+        (0, recovered),
+    ]
+    assert attempts[0].output_file != attempts[1].output_file
+    assert "retrying to recover a partial SBOM" in caplog.text
